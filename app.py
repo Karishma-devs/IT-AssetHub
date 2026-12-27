@@ -90,8 +90,9 @@ with st.form("employee_form"):
 
     if submitted:
         if name.strip() and email.strip() and role.strip():
+            conn = get_connection()
+
             try:
-                conn = get_connection()
                 cursor = conn.cursor()
 
                 cursor.execute("""
@@ -114,18 +115,27 @@ with st.form("employee_form"):
                 ))
 
                 conn.commit()
-                conn.close()
 
-                st.success(f"Employee {name} added successfully!")
+                st.success(
+                    f"Employee {name} added successfully!"
+                )
                 st.rerun()
 
             except sqlite3.IntegrityError:
+                conn.rollback()
                 st.error("This email address already exists.")
+
+            finally:
+                conn.close()
+
         else:
             st.warning("Please fill in all fields.")
 
 
-# EMPLOYEE DIRECTORY WITH SEARCH AND FILTER
+# =====================================
+# EMPLOYEE DIRECTORY WITH SEARCH
+# AND FILTER
+# =====================================
 
 st.subheader("Employee Directory")
 
@@ -156,7 +166,10 @@ conn.close()
 if employee_data:
     employee_df = pd.DataFrame(
         employee_data,
-        columns=["ID", "Name", "Email", "Department", "Role", "Status"]
+        columns=[
+            "ID", "Name", "Email",
+            "Department", "Role", "Status"
+        ]
     )
 
     if search_employee:
@@ -193,6 +206,152 @@ else:
 
 
 # =====================================
+# DELETE EMPLOYEE
+# =====================================
+
+st.subheader("🗑️ Delete Employee")
+
+st.warning(
+    "Permanent deletion is allowed only when an employee "
+    "has no linked IT assets or software access history. "
+    "Employees with linked records should be offboarded instead."
+)
+
+conn = get_connection()
+
+deletable_employees = conn.execute("""
+    SELECT e.id, e.name, e.email, e.department
+    FROM employees e
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM assets a
+        WHERE a.assigned_to = e.id
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM access_requests ar
+        WHERE ar.employee_id = e.id
+    )
+""").fetchall()
+
+conn.close()
+
+if deletable_employees:
+
+    delete_options = {
+        f"{name} (ID: {emp_id}) - {email}": emp_id
+        for emp_id, name, email, department in deletable_employees
+    }
+
+    with st.form("delete_employee_form"):
+
+        selected_delete_employee = st.selectbox(
+            "Select Employee to Delete",
+            list(delete_options.keys())
+        )
+
+        confirm_delete = st.checkbox(
+            "I understand this action permanently deletes "
+            "the employee record."
+        )
+
+        delete_submitted = st.form_submit_button(
+            "Delete Employee"
+        )
+
+        if delete_submitted:
+
+            if confirm_delete:
+
+                employee_id = delete_options[
+                    selected_delete_employee
+                ]
+
+                conn = get_connection()
+                cursor = conn.cursor()
+
+                try:
+                    cursor.execute("""
+                        SELECT name, email
+                        FROM employees
+                        WHERE id = ?
+                    """, (employee_id,))
+
+                    employee = cursor.fetchone()
+
+                    if employee:
+
+                        cursor.execute("""
+                            DELETE FROM employees
+                            WHERE id = ?
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM assets
+                                WHERE assigned_to = employees.id
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM access_requests
+                                WHERE employee_id = employees.id
+                            )
+                        """, (employee_id,))
+
+                        if cursor.rowcount == 1:
+
+                            cursor.execute("""
+                                INSERT INTO audit_logs
+                                (action, details)
+                                VALUES (?, ?)
+                            """, (
+                                "Employee Deleted",
+                                f"{employee[0]} ({employee[1]}) "
+                                f"| Employee ID: {employee_id}"
+                            ))
+
+                            conn.commit()
+
+                            st.success(
+                                f"Employee {employee[0]} "
+                                "deleted successfully!"
+                            )
+
+                        else:
+                            conn.rollback()
+
+                            st.error(
+                                "Employee has linked records "
+                                "or is no longer available for deletion."
+                            )
+
+                    else:
+                        st.error("Employee record not found.")
+
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+
+                    st.error(
+                        "Employee cannot be deleted because "
+                        "linked records exist."
+                    )
+
+                finally:
+                    conn.close()
+
+                st.rerun()
+
+            else:
+                st.warning(
+                    "Please confirm before deleting the employee."
+                )
+
+else:
+    st.info(
+        "No employees are currently eligible for permanent deletion. "
+        "Employees with linked records must be offboarded instead."
+    )
+
+
+# =====================================
 # IT ASSET MANAGEMENT
 # =====================================
 
@@ -206,7 +365,10 @@ with st.form("asset_form"):
 
     asset_type = st.selectbox(
         "Asset Type",
-        ["Laptop", "Desktop", "Monitor", "Keyboard", "Mouse", "Printer", "Other"]
+        [
+            "Laptop", "Desktop", "Monitor",
+            "Keyboard", "Mouse", "Printer", "Other"
+        ]
     )
 
     serial_number = st.text_input("Serial Number")
@@ -220,8 +382,9 @@ with st.form("asset_form"):
 
     if asset_submitted:
         if asset_name.strip() and serial_number.strip():
+            conn = get_connection()
+
             try:
-                conn = get_connection()
                 cursor = conn.cursor()
 
                 cursor.execute("""
@@ -244,18 +407,27 @@ with st.form("asset_form"):
                 ))
 
                 conn.commit()
-                conn.close()
 
                 st.success("IT Asset registered successfully!")
                 st.rerun()
 
             except sqlite3.IntegrityError:
+                conn.rollback()
                 st.error("This serial number already exists.")
+
+            finally:
+                conn.close()
+
         else:
-            st.warning("Please enter the asset name and serial number.")
+            st.warning(
+                "Please enter the asset name and serial number."
+            )
 
 
-# ASSET INVENTORY WITH SEARCH AND FILTER
+# =====================================
+# ASSET INVENTORY WITH SEARCH
+# AND FILTER
+# =====================================
 
 st.subheader("IT Asset Inventory")
 
@@ -281,7 +453,10 @@ conn.close()
 if asset_data:
     asset_df = pd.DataFrame(
         asset_data,
-        columns=["ID", "Asset Name", "Type", "Serial Number", "Status"]
+        columns=[
+            "ID", "Asset Name", "Type",
+            "Serial Number", "Status"
+        ]
     )
 
     if search_asset:
@@ -322,7 +497,8 @@ st.header("🔄 Asset Allocation")
 conn = get_connection()
 
 employees_list = conn.execute("""
-    SELECT id, name FROM employees
+    SELECT id, name
+    FROM employees
     WHERE status = 'Active'
 """).fetchall()
 
@@ -374,6 +550,7 @@ if employees_list and available_assets:
             ))
 
             if cursor.rowcount == 1:
+
                 cursor.execute("""
                     INSERT INTO audit_logs (action, details)
                     VALUES (?, ?)
@@ -384,6 +561,7 @@ if employees_list and available_assets:
 
                 conn.commit()
                 st.success("Asset allocated successfully!")
+
             else:
                 st.warning("This asset is no longer available.")
 
@@ -391,7 +569,9 @@ if employees_list and available_assets:
             st.rerun()
 
 else:
-    st.info("Add an active employee and an available asset before allocation.")
+    st.info(
+        "Add an active employee and an available asset before allocation."
+    )
 
 
 st.subheader("Current Asset Allocations")
@@ -411,7 +591,10 @@ conn.close()
 if allocation_data:
     allocation_df = pd.DataFrame(
         allocation_data,
-        columns=["Asset ID", "Asset", "Serial Number", "Assigned Employee"]
+        columns=[
+            "Asset ID", "Asset",
+            "Serial Number", "Assigned Employee"
+        ]
     )
 
     st.dataframe(
@@ -419,6 +602,7 @@ if allocation_data:
         use_container_width=True,
         hide_index=True
     )
+
 else:
     st.info("No assets allocated yet.")
 
@@ -435,7 +619,8 @@ st.subheader("Submit Software Access Request")
 conn = get_connection()
 
 active_employees = conn.execute("""
-    SELECT id, name FROM employees
+    SELECT id, name
+    FROM employees
     WHERE status = 'Active'
 """).fetchall()
 
@@ -474,6 +659,7 @@ if active_employees:
         )
 
         if request_submitted:
+
             if reason.strip():
                 conn = get_connection()
                 cursor = conn.cursor()
@@ -499,13 +685,18 @@ if active_employees:
                 conn.commit()
                 conn.close()
 
-                st.success("Access request submitted successfully!")
+                st.success(
+                    "Access request submitted successfully!"
+                )
                 st.rerun()
+
             else:
                 st.warning("Please provide a reason for access.")
 
 else:
-    st.info("Add an active employee before submitting a request.")
+    st.info(
+        "Add an active employee before submitting a request."
+    )
 
 
 st.subheader("Software Access Requests")
@@ -529,11 +720,8 @@ if requests_data:
     requests_df = pd.DataFrame(
         requests_data,
         columns=[
-            "Request ID",
-            "Employee",
-            "Software",
-            "Reason",
-            "Status"
+            "Request ID", "Employee",
+            "Software", "Reason", "Status"
         ]
     )
 
@@ -542,6 +730,7 @@ if requests_data:
         use_container_width=True,
         hide_index=True
     )
+
 else:
     st.info("No software access requests yet.")
 
@@ -584,7 +773,10 @@ if pending_requests:
             col1, col2 = st.columns(2)
 
             with col1:
-                if st.button("Approve", key=f"approve_{request_id}"):
+                if st.button(
+                    "Approve",
+                    key=f"approve_{request_id}"
+                ):
 
                     conn = get_connection()
                     cursor = conn.cursor()
@@ -611,7 +803,10 @@ if pending_requests:
                     st.rerun()
 
             with col2:
-                if st.button("Reject", key=f"reject_{request_id}"):
+                if st.button(
+                    "Reject",
+                    key=f"reject_{request_id}"
+                ):
 
                     conn = get_connection()
                     cursor = conn.cursor()
@@ -638,7 +833,9 @@ if pending_requests:
                     st.rerun()
 
 else:
-    st.success("No pending access requests. All requests reviewed!")
+    st.success(
+        "No pending access requests. All requests reviewed!"
+    )
 
 
 # =====================================
@@ -648,7 +845,9 @@ else:
 st.divider()
 st.header("📋 System Audit Logs")
 
-st.write("Track important activities performed in IT AssetHub.")
+st.write(
+    "Track important activities performed in IT AssetHub."
+)
 
 conn = get_connection()
 
@@ -665,10 +864,8 @@ if logs:
     logs_df = pd.DataFrame(
         logs,
         columns=[
-            "Log ID",
-            "Action",
-            "Details",
-            "Date & Time"
+            "Log ID", "Action",
+            "Details", "Date & Time"
         ]
     )
 
@@ -796,7 +993,9 @@ if active_employees:
                 )
 
 else:
-    st.info("There are no active employees available for offboarding.")
+    st.info(
+        "There are no active employees available for offboarding."
+    )
 
 
 # =====================================
@@ -852,6 +1051,7 @@ if inactive_employees:
 
             conn.commit()
             st.success("Employee reactivated successfully!")
+
         else:
             st.warning("Employee status has already changed.")
 
@@ -859,4 +1059,6 @@ if inactive_employees:
         st.rerun()
 
 else:
-    st.info("No inactive employees available for reactivation.")
+    st.info(
+        "No inactive employees available for reactivation."
+    )
