@@ -1,4 +1,3 @@
-
 import pandas as pd
 import streamlit as st
 import sqlite3
@@ -15,6 +14,29 @@ initialize_database()
 
 def get_connection():
     return sqlite3.connect("it_assethub.db")
+
+
+def get_deletion_eligibility(asset_count, access_count):
+    has_assets = asset_count > 0
+    has_access = access_count > 0
+
+    if has_assets and has_access:
+        return (
+            False,
+            "Cannot delete: Employee has linked IT assets "
+            "and software access history."
+        )
+    if has_assets:
+        return (
+            False,
+            "Cannot delete: Employee has linked IT assets."
+        )
+    if has_access:
+        return (
+            False,
+            "Cannot delete: Employee has software access history."
+        )
+    return True, "Eligible for permanent deletion."
 
 
 # =====================================
@@ -194,7 +216,7 @@ if employee_data:
 
     st.dataframe(
         employee_df,
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
@@ -211,144 +233,286 @@ else:
 
 st.subheader("🗑️ Delete Employee")
 
-st.warning(
-    "Permanent deletion is allowed only when an employee "
-    "has no linked IT assets or software access history. "
-    "Employees with linked records should be offboarded instead."
+st.write(
+    "Permanently delete employees who have no linked IT assets "
+    "or software access history. Employees with linked records "
+    "are protected and must be offboarded instead."
 )
+
+if "delete_employee_feedback" in st.session_state:
+    feedback_type, feedback_message = st.session_state.pop(
+        "delete_employee_feedback"
+    )
+    if feedback_type == "success":
+        st.success(feedback_message)
+    else:
+        st.error(feedback_message)
 
 conn = get_connection()
 
-deletable_employees = conn.execute("""
-    SELECT e.id, e.name, e.email, e.department
-    FROM employees e
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM assets a
-        WHERE a.assigned_to = e.id
+try:
+    employee_eligibility_rows = conn.execute("""
+        SELECT
+            e.id,
+            e.name,
+            e.email,
+            e.department,
+            e.role,
+            e.status,
+            COALESCE(a.asset_count, 0) AS asset_count,
+            COALESCE(ar.access_count, 0) AS access_count
+        FROM employees e
+        LEFT JOIN (
+            SELECT assigned_to, COUNT(*) AS asset_count
+            FROM assets
+            WHERE assigned_to IS NOT NULL
+            GROUP BY assigned_to
+        ) a ON a.assigned_to = e.id
+        LEFT JOIN (
+            SELECT employee_id, COUNT(*) AS access_count
+            FROM access_requests
+            WHERE employee_id IS NOT NULL
+            GROUP BY employee_id
+        ) ar ON ar.employee_id = e.id
+        ORDER BY e.id ASC
+    """).fetchall()
+finally:
+    conn.close()
+
+if employee_eligibility_rows:
+    eligibility_records = []
+    deletable_employees = []
+
+    for (
+        emp_id, emp_name, emp_email, emp_dept,
+        emp_role, emp_status, asset_count, access_count
+    ) in employee_eligibility_rows:
+        is_eligible, reason_text = get_deletion_eligibility(
+            asset_count, access_count
+        )
+
+        record = {
+            "Employee ID": emp_id,
+            "Name": emp_name,
+            "Email": emp_email,
+            "Department": emp_dept,
+            "Job Role": emp_role,
+            "Status": emp_status,
+            "Linked Assets": asset_count,
+            "Access Requests": access_count,
+            "Eligibility": "✅ Eligible" if is_eligible else "⛔ Blocked",
+            "Reason": reason_text
+        }
+        eligibility_records.append(record)
+
+        if is_eligible:
+            deletable_employees.append(record)
+
+    total_emp_count = len(eligibility_records)
+    eligible_emp_count = len(deletable_employees)
+    blocked_emp_count = total_emp_count - eligible_emp_count
+
+    del_col1, del_col2, del_col3 = st.columns(3)
+    del_col1.metric("Total Employees", total_emp_count)
+    del_col2.metric("Eligible for Deletion", eligible_emp_count)
+    del_col3.metric("Blocked from Deletion", blocked_emp_count)
+
+    st.markdown("#### Employee Deletion Eligibility")
+
+    eligibility_df = pd.DataFrame(eligibility_records)
+    st.dataframe(
+        eligibility_df,
+        use_container_width=True,
+        hide_index=True
     )
-    AND NOT EXISTS (
-        SELECT 1
-        FROM access_requests ar
-        WHERE ar.employee_id = e.id
-    )
-""").fetchall()
 
-conn.close()
-
-if deletable_employees:
-
-    delete_options = {
-        f"{name} (ID: {emp_id}) - {email}": emp_id
-        for emp_id, name, email, department in deletable_employees
-    }
-
-    with st.form("delete_employee_form"):
-
-        selected_delete_employee = st.selectbox(
-            "Select Employee to Delete",
-            list(delete_options.keys())
+    with st.expander("Why is deletion blocked?"):
+        st.markdown(
+            "- **Linked IT assets:** Employees who currently have IT assets "
+            "assigned to them cannot be permanently deleted.\n"
+            "- **Software access history:** Employees with past or current "
+            "software access requests (Pending, Approved, Rejected, or "
+            "Revoked) cannot be permanently deleted.\n"
+            "- **Preserving audit integrity:** Instead of permanently "
+            "deleting blocked employees, use the **Employee Offboarding** "
+            "section below to deactivate them, return assets, and revoke "
+            "approved access while keeping history intact."
         )
 
-        confirm_delete = st.checkbox(
-            "I understand this action permanently deletes "
-            "the employee record."
+    st.markdown("#### Permanent Deletion")
+
+    if deletable_employees:
+        delete_options = {
+            f"{emp['Name']} (ID: {emp['Employee ID']}) - {emp['Email']}": emp
+            for emp in deletable_employees
+        }
+
+        selected_delete_label = st.selectbox(
+            "Select Eligible Employee to Delete",
+            list(delete_options.keys()),
+            key="selected_delete_employee_label"
         )
 
-        delete_submitted = st.form_submit_button(
-            "Delete Employee"
+        selected_emp = delete_options[selected_delete_label]
+        selected_emp_id = selected_emp["Employee ID"]
+
+        with st.container(border=True):
+            st.markdown("**Selected Employee Details**")
+            info_col1, info_col2, info_col3 = st.columns(3)
+
+            with info_col1:
+                st.write(f"**Employee ID:** {selected_emp['Employee ID']}")
+                st.write(f"**Name:** {selected_emp['Name']}")
+
+            with info_col2:
+                st.write(f"**Email:** {selected_emp['Email']}")
+                st.write(f"**Department:** {selected_emp['Department']}")
+
+            with info_col3:
+                st.write(f"**Job Role:** {selected_emp['Job Role']}")
+                st.write(f"**Status:** {selected_emp['Status']}")
+
+        st.warning(
+            "Permanent deletion cannot be undone. This action removes the "
+            "employee record from IT AssetHub and records the event in "
+            "System Audit Logs."
         )
+
+        with st.form("delete_employee_form"):
+            confirm_delete = st.checkbox(
+                "I understand this action permanently deletes "
+                f"{selected_emp['Name']} (ID: {selected_emp_id}) "
+                "from the database.",
+                key=f"confirm_delete_employee_{selected_emp_id}"
+            )
+
+            delete_submitted = st.form_submit_button("Delete Employee")
 
         if delete_submitted:
-
-            if confirm_delete:
-
-                employee_id = delete_options[
-                    selected_delete_employee
-                ]
-
+            if not confirm_delete:
+                st.warning(
+                    "Please check the confirmation box before deleting "
+                    "the employee."
+                )
+            else:
                 conn = get_connection()
                 cursor = conn.cursor()
+                deleted_successfully = False
 
                 try:
+                    cursor.execute("PRAGMA foreign_keys = ON")
+
                     cursor.execute("""
-                        SELECT name, email
+                        SELECT name, email, department, role, status
                         FROM employees
                         WHERE id = ?
-                    """, (employee_id,))
+                    """, (selected_emp_id,))
 
                     employee = cursor.fetchone()
 
-                    if employee:
-
-                        cursor.execute("""
-                            DELETE FROM employees
-                            WHERE id = ?
-                            AND NOT EXISTS (
-                                SELECT 1
-                                FROM assets
-                                WHERE assigned_to = employees.id
-                            )
-                            AND NOT EXISTS (
-                                SELECT 1
-                                FROM access_requests
-                                WHERE employee_id = employees.id
-                            )
-                        """, (employee_id,))
-
-                        if cursor.rowcount == 1:
-
-                            cursor.execute("""
-                                INSERT INTO audit_logs
-                                (action, details)
-                                VALUES (?, ?)
-                            """, (
-                                "Employee Deleted",
-                                f"{employee[0]} ({employee[1]}) "
-                                f"| Employee ID: {employee_id}"
-                            ))
-
-                            conn.commit()
-
-                            st.success(
-                                f"Employee {employee[0]} "
-                                "deleted successfully!"
-                            )
-
-                        else:
-                            conn.rollback()
-
-                            st.error(
-                                "Employee has linked records "
-                                "or is no longer available for deletion."
-                            )
-
+                    if not employee:
+                        st.error(
+                            "Employee record not found. "
+                            "It may have already been deleted."
+                        )
                     else:
-                        st.error("Employee record not found.")
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM assets "
+                            "WHERE assigned_to = ?",
+                            (selected_emp_id,)
+                        )
+                        live_asset_count = cursor.fetchone()[0]
+
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM access_requests "
+                            "WHERE employee_id = ?",
+                            (selected_emp_id,)
+                        )
+                        live_access_count = cursor.fetchone()[0]
+
+                        live_eligible, live_reason = get_deletion_eligibility(
+                            live_asset_count, live_access_count
+                        )
+
+                        if not live_eligible:
+                            conn.rollback()
+                            st.error(live_reason)
+                        else:
+                            cursor.execute("""
+                                DELETE FROM employees
+                                WHERE id = ?
+                                AND NOT EXISTS (
+                                    SELECT 1
+                                    FROM assets
+                                    WHERE assigned_to = employees.id
+                                )
+                                AND NOT EXISTS (
+                                    SELECT 1
+                                    FROM access_requests
+                                    WHERE employee_id = employees.id
+                                )
+                            """, (selected_emp_id,))
+
+                            if cursor.rowcount == 1:
+                                cursor.execute("""
+                                    INSERT INTO audit_logs (action, details)
+                                    VALUES (?, ?)
+                                """, (
+                                    "Employee Deleted",
+                                    f"{employee[0]} ({employee[1]}) "
+                                    f"| Employee ID: {selected_emp_id}"
+                                ))
+
+                                conn.commit()
+                                deleted_successfully = True
+                                st.session_state["delete_employee_feedback"] = (
+                                    "success",
+                                    f"Employee {employee[0]} "
+                                    f"(ID: {selected_emp_id}) deleted "
+                                    "successfully and recorded in Audit Logs."
+                                )
+                            else:
+                                conn.rollback()
+                                st.error(
+                                    "Employee has linked records or is no "
+                                    "longer available for deletion."
+                                )
 
                 except sqlite3.IntegrityError:
                     conn.rollback()
-
                     st.error(
-                        "Employee cannot be deleted because "
-                        "linked records exist."
+                        "Cannot delete: Employee has linked records "
+                        "enforced by database constraints."
+                    )
+
+                except sqlite3.Error as exc:
+                    conn.rollback()
+                    st.error(
+                        "A database error occurred while deleting the "
+                        f"employee: {exc}"
                     )
 
                 finally:
                     conn.close()
 
-                st.rerun()
+                if deleted_successfully:
+                    st.rerun()
 
-            else:
-                st.warning(
-                    "Please confirm before deleting the employee."
-                )
+    else:
+        st.info(
+            "No employees are currently eligible for permanent deletion. "
+            "Review the Reason column in the table above to see why each "
+            "employee is blocked. Use Employee Offboarding to deactivate "
+            "employees with linked records."
+        )
 
 else:
-    st.info(
-        "No employees are currently eligible for permanent deletion. "
-        "Employees with linked records must be offboarded instead."
-    )
+    del_col1, del_col2, del_col3 = st.columns(3)
+    del_col1.metric("Total Employees", 0)
+    del_col2.metric("Eligible for Deletion", 0)
+    del_col3.metric("Blocked from Deletion", 0)
+
+    st.info("No employees found in the database yet.")
 
 
 # =====================================
